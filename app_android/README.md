@@ -4,10 +4,16 @@ Samodzielna, natywna aplikacja Kotlin/Jetpack Compose. Nie wymaga połączenia z
 
 ## Funkcje
 
-- Rejestrowanie treningu z ćwiczeniami i seriami (powtórzenia, kg, notatka)
-- Przeglądanie i usuwanie treningów
-- Zapisywanie, przeglądanie i usuwanie pomiarów masy ciała
+- Rejestrowanie treningu z ćwiczeniami i seriami (powtórzenia, kg, notatka), z automatycznym zapisem roboczym
+- Szablony treningów do ponownego użycia
+- Timer przerwy między seriami
+- Przeglądanie, edycja i usuwanie treningów
+- Kopia zapasowa danych w JSON, przywracanie z pliku oraz eksport CSV
+- Wykresy ciężaru, szacowanego 1RM, objętości treningowej, masy ciała, tkanki tłuszczowej i masy mięśniowej
+- Zapisywanie, przeglądanie i usuwanie pomiarów masy ciała, tkanki tłuszczowej i masy mięśniowej
 - Działa offline, bez konta i konfiguracji serwera
+
+Przywrócenie kopii JSON zastępuje wszystkie bieżące dane lokalne. Aplikacja prosi o potwierdzenie przed importem.
 
 ## Uruchomienie w Android Studio
 

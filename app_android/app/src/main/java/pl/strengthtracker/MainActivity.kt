@@ -1,8 +1,11 @@
 package pl.strengthtracker
 
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -47,10 +50,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -61,8 +66,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.StrokeCap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -90,10 +97,13 @@ private data class AppSnapshot(
     val exercises: List<Exercise>,
     val workouts: List<Workout>,
     val workoutDraft: WorkoutDraft?,
+    val workoutTemplates: List<WorkoutTemplate>,
     val weights: List<WeightEntry>,
     val records: List<PersonalRecord>,
     val selectedExerciseId: Int?,
     val progress: List<ProgressPoint>,
+    val estimatedOneRepMaxProgress: List<ProgressPoint>,
+    val trainingVolume: List<ProgressPoint>,
 )
 
 class MainActivity : ComponentActivity() {
@@ -112,15 +122,22 @@ private fun StrengthTrackerApp() {
     var tab by remember { mutableStateOf(0) }
     var exercises by remember { mutableStateOf(emptyList<Exercise>()) }
     var workouts by remember { mutableStateOf(emptyList<Workout>()) }
+    var workoutTemplates by remember { mutableStateOf(emptyList<WorkoutTemplate>()) }
     var draftDate by remember { mutableStateOf(today()) }
     var draftNotes by remember { mutableStateOf("") }
     var weights by remember { mutableStateOf(emptyList<WeightEntry>()) }
     var records by remember { mutableStateOf(emptyList<PersonalRecord>()) }
     var selectedExerciseId by remember { mutableStateOf<Int?>(null) }
     var progress by remember { mutableStateOf(emptyList<ProgressPoint>()) }
+    var estimatedOneRepMaxProgress by remember { mutableStateOf(emptyList<ProgressPoint>()) }
+    var trainingVolume by remember { mutableStateOf(emptyList<ProgressPoint>()) }
     var editingWorkout by remember { mutableStateOf<Workout?>(null) }
     var workoutSets by remember { mutableStateOf(emptyList<DraftSet>()) }
     var busy by remember { mutableStateOf(false) }
+    var restDurationSeconds by rememberSaveable { mutableIntStateOf(90) }
+    var restTimerDeadline by remember { mutableStateOf(0L) }
+    var restSecondsLeft by remember { mutableIntStateOf(0) }
+    var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
 
     suspend fun reload() {
         val loaded = withContext(Dispatchers.IO) {
@@ -131,14 +148,18 @@ private fun StrengthTrackerApp() {
                 exercises = exerciseList,
                 workouts = database.workouts(),
                 workoutDraft = database.workoutDraft(),
+                workoutTemplates = database.workoutTemplates(),
                 weights = database.bodyweight(),
                 records = database.personalRecords(),
                 selectedExerciseId = progressId,
                 progress = progressId?.let(database::progress).orEmpty(),
+                estimatedOneRepMaxProgress = progressId?.let(database::estimatedOneRepMaxProgress).orEmpty(),
+                trainingVolume = database.trainingVolume(),
             )
         }
         exercises = loaded.exercises
         workouts = loaded.workouts
+        workoutTemplates = loaded.workoutTemplates
         draftDate = loaded.workoutDraft?.date ?: today()
         draftNotes = loaded.workoutDraft?.notes.orEmpty()
         if (editingWorkout == null) {
@@ -148,12 +169,18 @@ private fun StrengthTrackerApp() {
         records = loaded.records
         selectedExerciseId = loaded.selectedExerciseId
         progress = loaded.progress
+        estimatedOneRepMaxProgress = loaded.estimatedOneRepMaxProgress
+        trainingVolume = loaded.trainingVolume
     }
 
     fun selectProgressExercise(exerciseId: Int) {
         selectedExerciseId = exerciseId
         scope.launch {
-            progress = withContext(Dispatchers.IO) { database.progress(exerciseId) }
+            val exerciseProgress = withContext(Dispatchers.IO) {
+                database.progress(exerciseId) to database.estimatedOneRepMaxProgress(exerciseId)
+            }
+            progress = exerciseProgress.first
+            estimatedOneRepMaxProgress = exerciseProgress.second
         }
     }
 
@@ -168,6 +195,52 @@ private fun StrengthTrackerApp() {
                 busy = false
             }
         }
+    }
+
+    LaunchedEffect(restTimerDeadline) {
+        val deadline = restTimerDeadline
+        while (deadline > 0) {
+            val remainingMillis = (deadline - System.currentTimeMillis()).coerceAtLeast(0)
+            restSecondsLeft = ((remainingMillis + 999) / 1000).toInt()
+            if (remainingMillis == 0L) {
+                restTimerDeadline = 0L
+                break
+            }
+            delay(250)
+        }
+        if (deadline == 0L || restTimerDeadline == 0L) restSecondsLeft = 0
+    }
+
+    val backupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri != null) perform {
+            val json = withContext(Dispatchers.IO) { database.exportJson() }
+            withContext(Dispatchers.IO) {
+                val output = context.contentResolver.openOutputStream(uri)
+                    ?: throw IOException("Nie można utworzyć pliku kopii")
+                output.bufferedWriter().use { it.write(json) }
+            }
+            snackbar.showSnackbar("Kopia zapasowa zapisana")
+        }
+    }
+    val csvLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv"),
+    ) { uri ->
+        if (uri != null) perform {
+            val csv = withContext(Dispatchers.IO) { database.exportCsv() }
+            withContext(Dispatchers.IO) {
+                val output = context.contentResolver.openOutputStream(uri)
+                    ?: throw IOException("Nie można utworzyć pliku CSV")
+                output.bufferedWriter().use { it.write(csv) }
+            }
+            snackbar.showSnackbar("Eksport CSV zapisany")
+        }
+    }
+    val restoreLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        pendingRestoreUri = uri
     }
 
     LaunchedEffect(database) { reload() }
@@ -244,6 +317,14 @@ private fun StrengthTrackerApp() {
                         draftDate = draftDate,
                         draftNotes = draftNotes,
                         sets = workoutSets,
+                        templates = workoutTemplates,
+                        restDurationSeconds = restDurationSeconds,
+                        restSecondsLeft = restSecondsLeft,
+                        onRestDurationChange = { restDurationSeconds = it },
+                        onStartRest = {
+                            restTimerDeadline = System.currentTimeMillis() + restDurationSeconds * 1000L
+                        },
+                        onStopRest = { restTimerDeadline = 0L },
                         onSetsChange = { date, notes, updatedSets ->
                             workoutSets = updatedSets
                             if (editingWorkout == null) {
@@ -254,6 +335,37 @@ private fun StrengthTrackerApp() {
                                         database.saveWorkoutDraft(date, notes, updatedSets)
                                     }
                                 }
+                            }
+                        },
+                        onSaveTemplate = { name, sets ->
+                            perform {
+                                val saved = withContext(Dispatchers.IO) {
+                                    database.saveWorkoutTemplate(name, sets)
+                                }
+                                if (!saved) {
+                                    snackbar.showSnackbar("Szablon o tej nazwie już istnieje")
+                                } else {
+                                    workoutTemplates = withContext(Dispatchers.IO) { database.workoutTemplates() }
+                                    snackbar.showSnackbar("Szablon zapisany")
+                                }
+                            }
+                        },
+                        onUseTemplate = { date, notes, template ->
+                            workoutSets = template.sets
+                            if (editingWorkout == null) {
+                                draftDate = date
+                                draftNotes = notes
+                                perform {
+                                    withContext(Dispatchers.IO) {
+                                        database.saveWorkoutDraft(date, notes, template.sets)
+                                    }
+                                }
+                            }
+                        },
+                        onDeleteTemplate = { template ->
+                            perform {
+                                withContext(Dispatchers.IO) { database.deleteWorkoutTemplate(template.id) }
+                                workoutTemplates = withContext(Dispatchers.IO) { database.workoutTemplates() }
                             }
                         },
                         onDraftMetadataChange = { date, notes ->
@@ -275,6 +387,7 @@ private fun StrengthTrackerApp() {
                                 workoutSets = emptyList()
                                 reload()
                                 editingWorkout = null
+                                restTimerDeadline = 0L
                                 snackbar.showSnackbar(if (workoutId == null) "Trening zapisany na tym urządzeniu" else "Trening zaktualizowany")
                             }
                         },
@@ -282,6 +395,9 @@ private fun StrengthTrackerApp() {
                     1 -> HistoryScreen(
                         workouts = workouts,
                         busy = busy,
+                        onExportBackup = { backupLauncher.launch("strength-tracker-backup-${today()}.json") },
+                        onImportBackup = { restoreLauncher.launch(arrayOf("application/json", "text/json")) },
+                        onExportCsv = { csvLauncher.launch("strength-tracker-export-${today()}.csv") },
                         onEdit = { workout ->
                             editingWorkout = workout
                             workoutSets = workout.sets.map { DraftSet(it.exerciseId, it.reps, it.weight) }
@@ -299,6 +415,8 @@ private fun StrengthTrackerApp() {
                         exercises = exercises,
                         selectedExerciseId = selectedExerciseId,
                         progress = progress,
+                        estimatedOneRepMaxProgress = estimatedOneRepMaxProgress,
+                        trainingVolume = trainingVolume,
                         records = records,
                         onSelectExercise = ::selectProgressExercise,
                     )
@@ -349,6 +467,35 @@ private fun StrengthTrackerApp() {
                 }
             }
         }
+        pendingRestoreUri?.let { uri ->
+            AlertDialog(
+                onDismissRequest = { pendingRestoreUri = null },
+                title = { Text("Przywrócić kopię zapasową?") },
+                text = { Text("Wszystkie obecne dane lokalne zostaną zastąpione danymi z pliku.") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingRestoreUri = null
+                            perform {
+                                val json = withContext(Dispatchers.IO) {
+                                    val input = context.contentResolver.openInputStream(uri)
+                                        ?: throw IOException("Nie można odczytać pliku kopii")
+                                    input.bufferedReader().use { it.readText() }
+                                }
+                                withContext(Dispatchers.IO) { database.restoreJson(json) }
+                                editingWorkout = null
+                                reload()
+                                snackbar.showSnackbar("Kopia zapasowa przywrócona")
+                            }
+                        },
+                        enabled = !busy,
+                    ) { Text("Przywróć dane") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingRestoreUri = null }) { Text("Anuluj") }
+                },
+            )
+        }
     }
 }
 
@@ -361,7 +508,16 @@ private fun WorkoutScreen(
     draftDate: String,
     draftNotes: String,
     sets: List<DraftSet>,
+    templates: List<WorkoutTemplate>,
+    restDurationSeconds: Int,
+    restSecondsLeft: Int,
+    onRestDurationChange: (Int) -> Unit,
+    onStartRest: () -> Unit,
+    onStopRest: () -> Unit,
     onSetsChange: (String, String, List<DraftSet>) -> Unit,
+    onSaveTemplate: (String, List<DraftSet>) -> Unit,
+    onUseTemplate: (String, String, WorkoutTemplate) -> Unit,
+    onDeleteTemplate: (WorkoutTemplate) -> Unit,
     onDraftMetadataChange: (String, String) -> Unit,
     onCancelEdit: () -> Unit,
     onSave: (Int?, String, String, List<DraftSet>) -> Unit,
@@ -377,9 +533,46 @@ private fun WorkoutScreen(
     var menuExpanded by remember { mutableStateOf(false) }
     var reps by remember { mutableStateOf("") }
     var weight by remember { mutableStateOf("") }
+    var showTemplatePicker by remember { mutableStateOf(false) }
+    var showSaveTemplate by remember { mutableStateOf(false) }
+    var templateName by remember { mutableStateOf("") }
+    var templateToReplace by remember { mutableStateOf<WorkoutTemplate?>(null) }
+    var templateToDelete by remember { mutableStateOf<WorkoutTemplate?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SectionTitle(if (editingWorkout == null) "Nowy trening" else "Edytuj trening", "Dodane serie zapisują się automatycznie")
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+                onClick = { showTemplatePicker = true },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) { Text("Wczytaj szablon") }
+            OutlinedButton(
+                onClick = { showSaveTemplate = true },
+                enabled = sets.isNotEmpty() && !busy,
+                modifier = Modifier.weight(1f),
+            ) { Text("Zapisz szablon") }
+        }
+        Text("Przerwa po serii", style = MaterialTheme.typography.labelLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(45, 60, 90, 120).forEach { seconds ->
+                OutlinedButton(
+                    onClick = { onRestDurationChange(seconds) },
+                    enabled = !busy,
+                    modifier = Modifier.weight(1f),
+                ) { Text(if (restDurationSeconds == seconds) "${seconds}s ✓" else "${seconds}s") }
+            }
+        }
+        if (restSecondsLeft > 0) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Przerwa: ${restSecondsLeft / 60}:${(restSecondsLeft % 60).toString().padStart(2, '0')}",
+                    modifier = Modifier.weight(1f),
+                    fontWeight = FontWeight.SemiBold,
+                )
+                TextButton(onClick = onStopRest) { Text("Pomiń") }
+            }
+        }
         OutlinedTextField(
             date,
             {
@@ -432,6 +625,7 @@ private fun WorkoutScreen(
                 val parsedWeight = weight.replace(',', '.').toDoubleOrNull()
                 if (selectedExercise != null && parsedReps != null && parsedReps > 0 && parsedWeight != null && parsedWeight >= 0) {
                     onSetsChange(date, notes, sets + DraftSet(selectedExercise!!.id, parsedReps, parsedWeight))
+                    onStartRest()
                     reps = ""
                     weight = ""
                 }
@@ -496,13 +690,117 @@ private fun WorkoutScreen(
             TextButton(onClick = onCancelEdit, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Anuluj edycję") }
         }
     }
+    if (showTemplatePicker) {
+        AlertDialog(
+            onDismissRequest = { showTemplatePicker = false },
+            title = { Text("Wybierz szablon") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (templates.isEmpty()) Text("Nie zapisano jeszcze szablonów.")
+                    templates.forEach { template ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = {
+                                    showTemplatePicker = false
+                                    if (sets.isNotEmpty()) templateToReplace = template
+                                    else onUseTemplate(date, notes, template)
+                                },
+                                enabled = !busy,
+                                modifier = Modifier.weight(1f),
+                            ) { Text(template.name) }
+                            TextButton(
+                                onClick = {
+                                    showTemplatePicker = false
+                                    templateToDelete = template
+                                },
+                                enabled = !busy,
+                            ) { Text("Usuń") }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showTemplatePicker = false }) { Text("Zamknij") } },
+        )
+    }
+    if (showSaveTemplate) {
+        AlertDialog(
+            onDismissRequest = { showSaveTemplate = false },
+            title = { Text("Zapisz szablon") },
+            text = {
+                OutlinedTextField(
+                    value = templateName,
+                    onValueChange = { templateName = it },
+                    label = { Text("Nazwa szablonu") },
+                    singleLine = true,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onSaveTemplate(templateName.trim(), sets)
+                        templateName = ""
+                        showSaveTemplate = false
+                    },
+                    enabled = templateName.isNotBlank() && !busy,
+                ) { Text("Zapisz") }
+            },
+            dismissButton = { TextButton(onClick = { showSaveTemplate = false }) { Text("Anuluj") } },
+        )
+    }
+    templateToReplace?.let { template ->
+        AlertDialog(
+            onDismissRequest = { templateToReplace = null },
+            title = { Text("Wczytać szablon?") },
+            text = { Text("Obecne serie zostaną zastąpione seriami z szablonu „${template.name}”.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    templateToReplace = null
+                    onUseTemplate(date, notes, template)
+                }) { Text("Zastąp serie") }
+            },
+            dismissButton = { TextButton(onClick = { templateToReplace = null }) { Text("Anuluj") } },
+        )
+    }
+    templateToDelete?.let { template ->
+        AlertDialog(
+            onDismissRequest = { templateToDelete = null },
+            title = { Text("Usunąć szablon?") },
+            text = { Text("Szablon „${template.name}” zostanie usunięty.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    templateToDelete = null
+                    onDeleteTemplate(template)
+                }) { Text("Usuń") }
+            },
+            dismissButton = { TextButton(onClick = { templateToDelete = null }) { Text("Anuluj") } },
+        )
+    }
 }
 
 @Composable
-private fun HistoryScreen(workouts: List<Workout>, busy: Boolean, onEdit: (Workout) -> Unit, onDelete: (Workout) -> Unit) {
+private fun HistoryScreen(
+    workouts: List<Workout>,
+    busy: Boolean,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    onExportCsv: () -> Unit,
+    onEdit: (Workout) -> Unit,
+    onDelete: (Workout) -> Unit,
+) {
     var pendingDelete by remember { mutableStateOf<Workout?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SectionTitle("Historia", "${workouts.size} treningów zapisanych lokalnie")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onExportBackup, enabled = !busy, modifier = Modifier.weight(1f)) {
+                Text("Kopia JSON")
+            }
+            OutlinedButton(onClick = onImportBackup, enabled = !busy, modifier = Modifier.weight(1f)) {
+                Text("Przywróć")
+            }
+        }
+        OutlinedButton(onClick = onExportCsv, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+            Text("Eksportuj CSV")
+        }
         if (workouts.isEmpty()) Text("Brak treningów do wyświetlenia.")
         workouts.forEach { workout ->
             Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
@@ -521,6 +819,12 @@ private fun HistoryScreen(workouts: List<Workout>, busy: Boolean, onEdit: (Worko
                         Text("${exerciseSets.first().exerciseName}  $setSummary")
                     }
                     if (workout.notes.isNotBlank()) Text(workout.notes, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    val volume = workout.sets.sumOf { it.reps.toDouble() * it.weight }
+                    Text(
+                        "Objętość: ${"%.0f".format(Locale.US, volume)} kg",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -542,13 +846,19 @@ private fun ProgressScreen(
     exercises: List<Exercise>,
     selectedExerciseId: Int?,
     progress: List<ProgressPoint>,
+    estimatedOneRepMaxProgress: List<ProgressPoint>,
+    trainingVolume: List<ProgressPoint>,
     records: List<PersonalRecord>,
     onSelectExercise: (Int) -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    var showOneRepMax by remember { mutableStateOf(false) }
     val selectedExercise = exercises.firstOrNull { it.id == selectedExerciseId }
+    val exercisePoints = if (showOneRepMax) estimatedOneRepMaxProgress else progress
+    val exerciseMetricTitle = if (showOneRepMax) "Szacowane 1RM" else "Najcięższa seria"
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SectionTitle("Postępy", "Najcięższa seria w kolejnych treningach")
+        SectionTitle("Postępy", "Ciężar, 1RM i objętość treningowa")
+        SectionTitle("Postęp ćwiczenia", selectedExercise?.name ?: "Wybierz ćwiczenie")
         ExposedDropdownMenuBox(expanded = menuExpanded, onExpandedChange = { menuExpanded = it }) {
             OutlinedTextField(
                 value = selectedExercise?.name ?: "Brak ćwiczeń",
@@ -567,15 +877,42 @@ private fun ProgressScreen(
                 }
             }
         }
-        if (progress.isNotEmpty()) {
-            LineChart(progress, Modifier.fillMaxWidth().height(190.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { showOneRepMax = false }, modifier = Modifier.weight(1f)) {
+                Text(if (showOneRepMax) "Ciężar" else "Ciężar ✓")
+            }
+            OutlinedButton(onClick = { showOneRepMax = true }, modifier = Modifier.weight(1f)) {
+                Text(if (showOneRepMax) "1RM ✓" else "1RM")
+            }
+        }
+        if (exercisePoints.isNotEmpty()) {
+            LineChart(exercisePoints, Modifier.fillMaxWidth().height(190.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(progress.first().date, style = MaterialTheme.typography.labelSmall)
-                Text("${progress.maxOf { it.weight }} kg", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-                Text(progress.last().date, style = MaterialTheme.typography.labelSmall)
+                Text(exercisePoints.first().date, style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "$exerciseMetricTitle: ${"%.1f".format(Locale.US, exercisePoints.maxOf { it.value })} kg",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(exercisePoints.last().date, style = MaterialTheme.typography.labelSmall)
             }
         } else {
             Text("Zapisz trening, aby zobaczyć wykres postępu.")
+        }
+        SectionTitle("Objętość treningowa", "Suma ciężaru × powtórzenia w każdym treningu")
+        if (trainingVolume.isNotEmpty()) {
+            LineChart(trainingVolume, Modifier.fillMaxWidth().height(170.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(trainingVolume.first().date, style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "${"%.0f".format(Locale.US, trainingVolume.maxOf { it.value })} kg",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(trainingVolume.last().date, style = MaterialTheme.typography.labelSmall)
+            }
+        } else {
+            Text("Zapisz trening, aby zobaczyć objętość.")
         }
 
         Spacer(Modifier.height(4.dp))
@@ -610,13 +947,13 @@ private fun LineChart(points: List<ProgressPoint>, modifier: Modifier = Modifier
             drawLine(Color(0xFFE3E7E2), Offset(left, y), Offset(right, y), strokeWidth = 1.dp.toPx())
         }
         if (points.isEmpty()) return@Canvas
-        val values = points.map { it.weight }
+        val values = points.map { it.value }
         val minimum = values.minOrNull() ?: return@Canvas
         val spread = (values.maxOrNull() ?: minimum) - minimum
         val range = if (spread < 0.1) 1.0 else spread
         val coordinates = points.mapIndexed { index, point ->
             val x = if (points.size == 1) (left + right) / 2 else left + (right - left) * index / (points.size - 1)
-            val y = bottom - ((point.weight - minimum) / range).toFloat() * (bottom - top)
+            val y = bottom - ((point.value - minimum) / range).toFloat() * (bottom - top)
             Offset(x, y)
         }
         coordinates.zipWithNext().forEach { (start, end) ->
@@ -686,6 +1023,20 @@ private fun BodyweightScreen(
     var weight by remember { mutableStateOf("") }
     var bodyFatPercentage by remember { mutableStateOf("") }
     var muscleMassKg by remember { mutableStateOf("") }
+    var selectedMetric by rememberSaveable { mutableStateOf("weight") }
+    val metricPoints = entries.sortedBy { it.date }.mapNotNull { entry ->
+        val value = when (selectedMetric) {
+            "bodyFat" -> entry.bodyFatPercentage
+            "muscleMass" -> entry.muscleMassKg
+            else -> entry.weight
+        }
+        value?.let { ProgressPoint(entry.date, it) }
+    }
+    val metricLabel = when (selectedMetric) {
+        "bodyFat" -> "Tłuszcz (%)"
+        "muscleMass" -> "Mięśnie (kg)"
+        else -> "Masa (kg)"
+    }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SectionTitle("Masa ciała", "Pomiary przechowywane na tym urządzeniu")
         OutlinedTextField(date, { date = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Data (RRRR-MM-DD)") }, singleLine = true)
@@ -741,12 +1092,24 @@ private fun BodyweightScreen(
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Zapisz pomiar") }
         Spacer(Modifier.height(4.dp))
-        if (entries.size > 1) {
-            SectionTitle("Trend masy ciała", "${entries.last().date} – ${entries.first().date}")
-            LineChart(
-                entries.sortedBy { it.date }.map { ProgressPoint(it.date, it.weight) },
-                Modifier.fillMaxWidth().height(170.dp),
-            )
+        SectionTitle("Skład ciała", "Wybierz pomiar do porównania w czasie")
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(
+                "weight" to "Masa",
+                "bodyFat" to "Tłuszcz",
+                "muscleMass" to "Mięśnie",
+            ).forEach { (metric, label) ->
+                OutlinedButton(
+                    onClick = { selectedMetric = metric },
+                    modifier = Modifier.weight(1f),
+                ) { Text(if (selectedMetric == metric) "$label ✓" else label) }
+            }
+        }
+        if (metricPoints.size > 1) {
+            SectionTitle(metricLabel, "${metricPoints.first().date} – ${metricPoints.last().date}")
+            LineChart(metricPoints, Modifier.fillMaxWidth().height(170.dp))
+        } else {
+            Text("Dodaj co najmniej dwa pomiary z wartością „$metricLabel”, aby zobaczyć wykres.")
         }
         Text("Ostatnie pomiary", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         if (entries.isEmpty()) Text("Brak pomiarów.")
