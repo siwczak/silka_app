@@ -19,7 +19,16 @@ Przywrócenie kopii JSON zastępuje wszystkie bieżące dane lokalne. Aplikacja 
 1. Otwórz folder `app_android` w Android Studio i poczekaj na synchronizację Gradle.
 2. Uruchom konfigurację `app` na telefonie lub emulatorze. Aplikacja działa od razu i nie wymaga dodatkowej konfiguracji.
 
-Do kompilacji wymagane jest Android Studio z Android SDK 35 oraz JDK 17 lub nowsze wspierane przez używaną wersję Gradle. Android Studio dostarcza własne JDK. Wybierz je w `Settings > Build, Execution, Deployment > Build Tools > Gradle > Gradle JDK` (Embedded JDK), zamiast JDK 25 z logu.
+Do kompilacji wymagane jest Android Studio z Android SDK 36 oraz JDK 17. Wybierz JDK 17 w `Settings > Build, Execution, Deployment > Build Tools > Gradle > Gradle JDK`.
+
+## Przygotowanie wydania do Google Play
+
+1. W Android Studio wybierz `Build > Generate Signed Bundle / APK > Android App Bundle`.
+2. Utwórz klucz przesyłania albo wskaż istniejący. Zapisz plik keystore i hasła w bezpiecznym miejscu poza repozytorium — są potrzebne do publikowania aktualizacji.
+3. Wybierz wariant `release` i wygeneruj AAB. Nie wysyłaj do Play Console debug APK.
+4. W Play Console włącz Play App Signing, prześlij AAB na ścieżkę testową i uzupełnij wymagane informacje o aplikacji.
+
+`versionCode` musi rosnąć przy każdej kolejnej wersji. Przed publikacją uzupełnij w Play Console politykę prywatności, formularz bezpieczeństwa danych i deklarację aplikacji zdrowotnej zgodnie z faktycznym działaniem aplikacji. Dla osobistych kont deweloperskich utworzonych po 13 listopada 2023 r. wymagany jest zamknięty test z co najmniej 12 testerami, którzy dołączą nieprzerwanie na 14 dni, zanim będzie można złożyć wniosek o dostęp do produkcji.
 
 ### Gdy Gradle zgłasza `OutOfMemoryError`
 
