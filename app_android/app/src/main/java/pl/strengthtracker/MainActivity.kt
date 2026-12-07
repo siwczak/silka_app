@@ -50,7 +50,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,7 +65,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.StrokeCap
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -134,9 +132,6 @@ private fun StrengthTrackerApp() {
     var editingWorkout by remember { mutableStateOf<Workout?>(null) }
     var workoutSets by remember { mutableStateOf(emptyList<DraftSet>()) }
     var busy by remember { mutableStateOf(false) }
-    var restDurationSeconds by rememberSaveable { mutableIntStateOf(90) }
-    var restTimerDeadline by remember { mutableStateOf(0L) }
-    var restSecondsLeft by remember { mutableIntStateOf(0) }
     var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
 
     suspend fun reload() {
@@ -195,20 +190,6 @@ private fun StrengthTrackerApp() {
                 busy = false
             }
         }
-    }
-
-    LaunchedEffect(restTimerDeadline) {
-        val deadline = restTimerDeadline
-        while (deadline > 0) {
-            val remainingMillis = (deadline - System.currentTimeMillis()).coerceAtLeast(0)
-            restSecondsLeft = ((remainingMillis + 999) / 1000).toInt()
-            if (remainingMillis == 0L) {
-                restTimerDeadline = 0L
-                break
-            }
-            delay(250)
-        }
-        if (deadline == 0L || restTimerDeadline == 0L) restSecondsLeft = 0
     }
 
     val backupLauncher = rememberLauncherForActivityResult(
@@ -318,13 +299,6 @@ private fun StrengthTrackerApp() {
                         draftNotes = draftNotes,
                         sets = workoutSets,
                         templates = workoutTemplates,
-                        restDurationSeconds = restDurationSeconds,
-                        restSecondsLeft = restSecondsLeft,
-                        onRestDurationChange = { restDurationSeconds = it },
-                        onStartRest = {
-                            restTimerDeadline = System.currentTimeMillis() + restDurationSeconds * 1000L
-                        },
-                        onStopRest = { restTimerDeadline = 0L },
                         onSetsChange = { date, notes, updatedSets ->
                             workoutSets = updatedSets
                             if (editingWorkout == null) {
@@ -387,7 +361,6 @@ private fun StrengthTrackerApp() {
                                 workoutSets = emptyList()
                                 reload()
                                 editingWorkout = null
-                                restTimerDeadline = 0L
                                 snackbar.showSnackbar(if (workoutId == null) "Trening zapisany na tym urządzeniu" else "Trening zaktualizowany")
                             }
                         },
@@ -509,11 +482,6 @@ private fun WorkoutScreen(
     draftNotes: String,
     sets: List<DraftSet>,
     templates: List<WorkoutTemplate>,
-    restDurationSeconds: Int,
-    restSecondsLeft: Int,
-    onRestDurationChange: (Int) -> Unit,
-    onStartRest: () -> Unit,
-    onStopRest: () -> Unit,
     onSetsChange: (String, String, List<DraftSet>) -> Unit,
     onSaveTemplate: (String, List<DraftSet>) -> Unit,
     onUseTemplate: (String, String, WorkoutTemplate) -> Unit,
@@ -552,26 +520,6 @@ private fun WorkoutScreen(
                 enabled = sets.isNotEmpty() && !busy,
                 modifier = Modifier.weight(1f),
             ) { Text("Zapisz szablon") }
-        }
-        Text("Przerwa po serii", style = MaterialTheme.typography.labelLarge)
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf(45, 60, 90, 120).forEach { seconds ->
-                OutlinedButton(
-                    onClick = { onRestDurationChange(seconds) },
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f),
-                ) { Text(if (restDurationSeconds == seconds) "${seconds}s ✓" else "${seconds}s") }
-            }
-        }
-        if (restSecondsLeft > 0) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Przerwa: ${restSecondsLeft / 60}:${(restSecondsLeft % 60).toString().padStart(2, '0')}",
-                    modifier = Modifier.weight(1f),
-                    fontWeight = FontWeight.SemiBold,
-                )
-                TextButton(onClick = onStopRest) { Text("Pomiń") }
-            }
         }
         OutlinedTextField(
             date,
@@ -625,7 +573,6 @@ private fun WorkoutScreen(
                 val parsedWeight = weight.replace(',', '.').toDoubleOrNull()
                 if (selectedExercise != null && parsedReps != null && parsedReps > 0 && parsedWeight != null && parsedWeight >= 0) {
                     onSetsChange(date, notes, sets + DraftSet(selectedExercise!!.id, parsedReps, parsedWeight))
-                    onStartRest()
                     reps = ""
                     weight = ""
                 }
