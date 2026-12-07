@@ -89,6 +89,7 @@ private fun decimalInput(value: String): String {
 private data class AppSnapshot(
     val exercises: List<Exercise>,
     val workouts: List<Workout>,
+    val workoutDraft: WorkoutDraft?,
     val weights: List<WeightEntry>,
     val records: List<PersonalRecord>,
     val selectedExerciseId: Int?,
@@ -111,6 +112,8 @@ private fun StrengthTrackerApp() {
     var tab by remember { mutableStateOf(0) }
     var exercises by remember { mutableStateOf(emptyList<Exercise>()) }
     var workouts by remember { mutableStateOf(emptyList<Workout>()) }
+    var draftDate by remember { mutableStateOf(today()) }
+    var draftNotes by remember { mutableStateOf("") }
     var weights by remember { mutableStateOf(emptyList<WeightEntry>()) }
     var records by remember { mutableStateOf(emptyList<PersonalRecord>()) }
     var selectedExerciseId by remember { mutableStateOf<Int?>(null) }
@@ -127,6 +130,7 @@ private fun StrengthTrackerApp() {
             AppSnapshot(
                 exercises = exerciseList,
                 workouts = database.workouts(),
+                workoutDraft = database.workoutDraft(),
                 weights = database.bodyweight(),
                 records = database.personalRecords(),
                 selectedExerciseId = progressId,
@@ -135,6 +139,11 @@ private fun StrengthTrackerApp() {
         }
         exercises = loaded.exercises
         workouts = loaded.workouts
+        draftDate = loaded.workoutDraft?.date ?: today()
+        draftNotes = loaded.workoutDraft?.notes.orEmpty()
+        if (editingWorkout == null) {
+            workoutSets = loaded.workoutDraft?.sets.orEmpty()
+        }
         weights = loaded.weights
         records = loaded.records
         selectedExerciseId = loaded.selectedExerciseId
@@ -232,9 +241,31 @@ private fun StrengthTrackerApp() {
                         exercises = exercises,
                         busy = busy,
                         editingWorkout = editingWorkout,
+                        draftDate = draftDate,
+                        draftNotes = draftNotes,
                         sets = workoutSets,
-                        onSetsChange = { workoutSets = it },
-                        onCancelEdit = { editingWorkout = null; workoutSets = emptyList() },
+                        onSetsChange = { date, notes, updatedSets ->
+                            workoutSets = updatedSets
+                            if (editingWorkout == null) {
+                                draftDate = date
+                                draftNotes = notes
+                                perform {
+                                    withContext(Dispatchers.IO) {
+                                        database.saveWorkoutDraft(date, notes, updatedSets)
+                                    }
+                                }
+                            }
+                        },
+                        onDraftMetadataChange = { date, notes ->
+                            if (editingWorkout == null) {
+                                draftDate = date
+                                draftNotes = notes
+                            }
+                        },
+                        onCancelEdit = {
+                            editingWorkout = null
+                            perform { reload() }
+                        },
                         onSave = { workoutId, date, notes, sets ->
                             perform {
                                 withContext(Dispatchers.IO) {
@@ -299,9 +330,11 @@ private fun StrengthTrackerApp() {
                     else -> BodyweightScreen(
                         entries = weights,
                         busy = busy,
-                        onSave = { date, weight ->
+                        onSave = { date, weight, bodyFatPercentage, muscleMassKg ->
                             perform {
-                                withContext(Dispatchers.IO) { database.saveBodyweight(date, weight) }
+                                withContext(Dispatchers.IO) {
+                                    database.saveBodyweight(date, weight, bodyFatPercentage, muscleMassKg)
+                                }
                                 reload()
                                 snackbar.showSnackbar("Pomiar zapisany")
                             }
@@ -325,13 +358,16 @@ private fun WorkoutScreen(
     exercises: List<Exercise>,
     busy: Boolean,
     editingWorkout: Workout?,
+    draftDate: String,
+    draftNotes: String,
     sets: List<DraftSet>,
-    onSetsChange: (List<DraftSet>) -> Unit,
+    onSetsChange: (String, String, List<DraftSet>) -> Unit,
+    onDraftMetadataChange: (String, String) -> Unit,
     onCancelEdit: () -> Unit,
     onSave: (Int?, String, String, List<DraftSet>) -> Unit,
 ) {
-    var date by remember(editingWorkout?.id) { mutableStateOf(editingWorkout?.date ?: today()) }
-    var notes by remember(editingWorkout?.id) { mutableStateOf(editingWorkout?.notes ?: "") }
+    var date by remember(editingWorkout?.id, draftDate) { mutableStateOf(editingWorkout?.date ?: draftDate) }
+    var notes by remember(editingWorkout?.id, draftNotes) { mutableStateOf(editingWorkout?.notes ?: draftNotes) }
     var selectedExercise by remember(exercises, editingWorkout?.id) {
         mutableStateOf(
             editingWorkout?.sets?.firstOrNull()?.let { set -> exercises.firstOrNull { it.id == set.exerciseId } }
@@ -343,8 +379,17 @@ private fun WorkoutScreen(
     var weight by remember { mutableStateOf("") }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SectionTitle(if (editingWorkout == null) "Nowy trening" else "Edytuj trening", "Zapisuj serie na bieżąco")
-        OutlinedTextField(date, { date = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Data (RRRR-MM-DD)") }, singleLine = true)
+        SectionTitle(if (editingWorkout == null) "Nowy trening" else "Edytuj trening", "Dodane serie zapisują się automatycznie")
+        OutlinedTextField(
+            date,
+            {
+                date = it
+                onDraftMetadataChange(it, notes)
+            },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Data (RRRR-MM-DD)") },
+            singleLine = true,
+        )
         ExposedDropdownMenuBox(expanded = menuExpanded, onExpandedChange = { menuExpanded = it }) {
             OutlinedTextField(
                 value = selectedExercise?.name ?: "Brak ćwiczeń",
@@ -386,16 +431,21 @@ private fun WorkoutScreen(
                 val parsedReps = reps.toIntOrNull()
                 val parsedWeight = weight.replace(',', '.').toDoubleOrNull()
                 if (selectedExercise != null && parsedReps != null && parsedReps > 0 && parsedWeight != null && parsedWeight >= 0) {
-                    onSetsChange(sets + DraftSet(selectedExercise!!.id, parsedReps, parsedWeight))
+                    onSetsChange(date, notes, sets + DraftSet(selectedExercise!!.id, parsedReps, parsedWeight))
                     reps = ""
                     weight = ""
                 }
             },
-            enabled = selectedExercise != null,
+            enabled = selectedExercise != null && !busy,
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Dodaj serię") }
 
         if (sets.isNotEmpty()) {
+            Text(
+                "Niedokończony trening zostanie zachowany na tym urządzeniu.",
+                style = MaterialTheme.typography.bodySmall,
+                color = Forest,
+            )
             Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     sets.withIndex().groupBy { it.value.exerciseId }.forEach { (exerciseId, exerciseSets) ->
@@ -409,8 +459,9 @@ private fun WorkoutScreen(
                                 )
                                 TextButton(
                                     onClick = {
-                                        onSetsChange(sets.filterIndexed { index, _ -> index != indexedSet.index })
+                                        onSetsChange(date, notes, sets.filterIndexed { index, _ -> index != indexedSet.index })
                                     },
+                                    enabled = !busy,
                                 ) { Text("Usuń") }
                             }
                         }
@@ -418,13 +469,24 @@ private fun WorkoutScreen(
                 }
             }
         }
-        OutlinedTextField(notes, { notes = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Notatka (opcjonalnie)") }, minLines = 2)
+        OutlinedTextField(
+            notes,
+            {
+                notes = it
+                onDraftMetadataChange(date, it)
+            },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Notatka (opcjonalnie)") },
+            minLines = 2,
+        )
         Button(
             onClick = {
                 if (sets.isNotEmpty()) {
                     onSave(editingWorkout?.id, date, notes, sets)
-                    notes = ""
-                    date = today()
+                    if (editingWorkout == null) {
+                        notes = ""
+                        date = today()
+                    }
                 }
             },
             enabled = sets.isNotEmpty() && !busy,
@@ -617,11 +679,13 @@ private fun ExerciseScreen(
 private fun BodyweightScreen(
     entries: List<WeightEntry>,
     busy: Boolean,
-    onSave: (String, Double) -> Unit,
+    onSave: (String, Double, Double?, Double?) -> Unit,
     onDelete: (WeightEntry) -> Unit,
 ) {
     var date by remember { mutableStateOf(today()) }
     var weight by remember { mutableStateOf("") }
+    var bodyFatPercentage by remember { mutableStateOf("") }
+    var muscleMassKg by remember { mutableStateOf("") }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SectionTitle("Masa ciała", "Pomiary przechowywane na tym urządzeniu")
         OutlinedTextField(date, { date = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Data (RRRR-MM-DD)") }, singleLine = true)
@@ -633,16 +697,47 @@ private fun BodyweightScreen(
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                value = bodyFatPercentage,
+                onValueChange = { bodyFatPercentage = decimalInput(it) },
+                modifier = Modifier.weight(1f),
+                label = { Text("Tłuszcz (%)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            )
+            OutlinedTextField(
+                value = muscleMassKg,
+                onValueChange = { muscleMassKg = decimalInput(it) },
+                modifier = Modifier.weight(1f),
+                label = { Text("Mięśnie (kg)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            )
+        }
+        val parsedWeight = weight.replace(',', '.').toDoubleOrNull()?.takeIf { it > 0 }
+        val validBodyFat = bodyFatPercentage.isBlank()
+            || bodyFatPercentage.replace(',', '.').toDoubleOrNull()?.let { it > 0 && it < 100 } == true
+        val validMuscleMass = muscleMassKg.isBlank()
+            || muscleMassKg.replace(',', '.').toDoubleOrNull()?.let { it > 0 } == true
         Button(
             onClick = {
-                val parsed = weight.replace(',', '.').toDoubleOrNull()
-                if (parsed != null && parsed > 0) {
-                    onSave(date, parsed)
+                if (parsedWeight != null && validBodyFat && validMuscleMass) {
+                    val parsedBodyFat = bodyFatPercentage.replace(',', '.').toDoubleOrNull()
+                        ?.takeIf { it > 0 && it < 100 }
+                    val parsedMuscleMass = muscleMassKg.replace(',', '.').toDoubleOrNull()
+                        ?.takeIf { it > 0 }
+                    onSave(date, parsedWeight, parsedBodyFat, parsedMuscleMass)
                     weight = ""
+                    bodyFatPercentage = ""
+                    muscleMassKg = ""
                     date = today()
                 }
             },
-            enabled = weight.replace(',', '.').toDoubleOrNull()?.let { it > 0 } == true && !busy,
+            enabled = parsedWeight != null && validBodyFat && validMuscleMass && !busy,
             modifier = Modifier.fillMaxWidth(),
         ) { Text("Zapisz pomiar") }
         Spacer(Modifier.height(4.dp))
@@ -662,7 +757,15 @@ private fun BodyweightScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(entry.date, modifier = Modifier.weight(1f))
-                    Text("${entry.weight} kg", fontWeight = FontWeight.SemiBold)
+                    Column(modifier = Modifier.padding(vertical = 8.dp), horizontalAlignment = Alignment.End) {
+                        Text("${entry.weight} kg", fontWeight = FontWeight.SemiBold)
+                        entry.bodyFatPercentage?.let {
+                            Text("Tłuszcz: $it%", style = MaterialTheme.typography.bodySmall)
+                        }
+                        entry.muscleMassKg?.let {
+                            Text("Mięśnie: $it kg", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                     androidx.compose.material3.IconButton(onClick = { onDelete(entry) }, enabled = !busy) {
                         androidx.compose.material3.Icon(Icons.Default.Delete, contentDescription = "Usuń pomiar", tint = MaterialTheme.colorScheme.error)
                     }
